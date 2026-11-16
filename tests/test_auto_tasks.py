@@ -92,6 +92,35 @@ class AutoTaskTests(Fixture):
             self.assertEqual(service.push_paths['pt'], '/115open/pt/tv')
         self.assertEqual(sum('挂载映射未读取' in e['message'] for e in service.state.query('SELECT message FROM events')), 1)
 
+    def test_push_paths_match_events_from_the_native_storage(self):
+        # Mount goes through a WebDAV storage, events still come from the native 115open.
+        service = self.service()
+        service.config['libraries'][0].update(cloud_path='/tv', source='/mnt/cloud/115/pt/tv',
+                                              push_paths=['/115open/pt/tv/'])
+        mounts = [{'mount': '/mnt/cloud/115', 'source': '/WebDAV/115open', 'mounted': True}]
+        with patch('bridge.service.CloudClient') as client:
+            client.return_value.mount_points.return_value = mounts
+            service.discover()
+        self.assertEqual(service.push_paths['pt'], '/WebDAV/115open/pt/tv')
+        service.change({'path': '/115open/pt/tv/Show/e01.zh.srt', 'new_path': '', 'type': 0})
+        service.change({'path': '/WebDAV/115open/pt/tv/Other/e01.mkv', 'new_path': '', 'type': 0})
+        service.change({'path': '/115open/pt/tvx/e01.mkv', 'new_path': '', 'type': 0})
+        self.assertEqual(set(service.pending), {('pt', 'Show'), ('pt', 'Other')})
+        push = service.status()['push']
+        self.assertEqual((push['matched'], push['ignored']), (2, 1))
+        self.assertEqual(service.status()['libraries'][0]['push_paths'], ['/115open/pt/tv/'])
+
+    def test_push_paths_are_validated_and_migrated(self):
+        from bridge.config import load, validate
+        config = copy.deepcopy(self.config)
+        del config['libraries'][0]['push_paths']
+        atomic_json(self.data/'config.json', config)
+        self.assertEqual(load(self.data/'config.json')['libraries'][0]['push_paths'], [])
+        for bad in ('/115open/pt/tv', ['115open/pt'], ['/'], ['/a/../b'], ['/a\\b'], ['/x']*9):
+            config['libraries'][0]['push_paths'] = bad
+            with self.assertRaises(ValueError):
+                validate(config, self.data)
+
     def test_directory_check_scans_new_and_changed_top_folders_only(self):
         service = self.service()
         listings = [[entry('A', 1), entry('B', 1), entry('.media-bridge-ready', 1, False)],

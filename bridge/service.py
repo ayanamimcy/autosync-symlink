@@ -139,13 +139,18 @@ class Service:
             if not lib["enabled"]:
                 continue
             cp = self.push_paths.get(lib["id"], self.cloud_paths.get(lib["id"]))
-            if cp is None:
+            # push_paths: extra full paths of the same folder, e.g. the native "/115open/pt/tv"
+            # when the mount goes through another storage ("/WebDAV/115open") but the events
+            # still come from 115open.
+            prefixes = list(dict.fromkeys(x.rstrip("/") for x in ([cp] if cp else []) + lib.get("push_paths", [])))
+            if not prefixes:
                 self.schedule(lib["id"], "", "CD2 文件通知（库映射未知）"); matched = True; continue
             for p in (event["path"],event["new_path"]):
                 if not p or ".." in p.split("/") or "\\" in p:
                     continue
-                if p == cp or p.startswith(cp+"/"):
-                    rel = p[len(cp):].lstrip("/")
+                prefix = next((x for x in prefixes if p == x or p.startswith(x+"/")), None)
+                if prefix is not None:
+                    rel = p[len(prefix):].lstrip("/")
                     # A directory event scans that directory itself: for a top-level folder
                     # its parent would be the library root, i.e. a whole-library scan.
                     # A vanished scope (deleted / renamed away) scans as empty and its
@@ -449,7 +454,7 @@ class Service:
                 "pending_notifications":self.state.query("SELECT COUNT(*) AS n FROM notices")[0]["n"],
                 "libraries":[{"id":x["id"],"name":x["name"],"enabled":x["enabled"],"source":x["source"],
                               "output":x["output"],"mode":x["mode"],"cloud_path":self.cloud_paths.get(x["id"]),
-                              "push_path":self.push_paths.get(x["id"]),
+                              "push_path":self.push_paths.get(x["id"]),"push_paths":x.get("push_paths",[]),
                               "last":self.last_results.get(x["id"]),"scan":self.state.scan_status(x["id"]),
                               "progress":live_progress.get(x["id"])} for x in self.config["libraries"]],
                 "jobs":jobs, "waiting":waiting,

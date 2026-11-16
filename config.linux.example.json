@@ -52,6 +52,7 @@
       "mount_root": "/mnt/clouddrive/115",
       "output_mount_root": "",
       "cloud_path": "/115/pt/movie",
+      "push_paths": [],
       "mode": "symlink",
       "strm_prefix": "",
       "sentinel": ".media-bridge-ready"
@@ -65,6 +66,7 @@
       "mount_root": "/mnt/clouddrive/115",
       "output_mount_root": "",
       "cloud_path": "/115/pt/tv",
+      "push_paths": [],
       "mode": "symlink",
       "strm_prefix": "",
       "sentinel": ".media-bridge-ready"
@@ -78,6 +80,7 @@
       "mount_root": "/mnt/clouddrive/115",
       "output_mount_root": "",
       "cloud_path": "/115/pt/bangumi",
+      "push_paths": [],
       "mode": "symlink",
       "strm_prefix": "",
       "sentinel": ".media-bridge-ready"

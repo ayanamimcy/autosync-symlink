@@ -52,6 +52,7 @@
       "mount_root": "",
       "output_mount_root": "",
       "cloud_path": "",
+      "push_paths": [],
       "mode": "symlink",
       "strm_prefix": "",
       "sentinel": ".media-bridge-ready"

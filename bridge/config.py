@@ -24,7 +24,7 @@ DEFAULT = {
     "libraries": [{"id": "pt", "name": "PT 媒体库", "enabled": False,
                    "source": "/mnt/clouddrive/pt", "output": "/srv/media/library/pt",
                    "mount_root": "", "output_mount_root": "",
-                   "cloud_path": "", "mode": "symlink", "strm_prefix": "",
+                   "cloud_path": "", "push_paths": [], "mode": "symlink", "strm_prefix": "",
                    "sentinel": ".media-bridge-ready"}],
     "servers": [
         {"id": "plex", "kind": "plex", "enabled": False,
@@ -171,6 +171,11 @@ def validate(c, data_dir=None):
         cp = lib["cloud_path"]
         if cp and (not cp.startswith("/") or ".." in cp.split("/") or "\\" in cp):
             raise ValueError("cloud_path 必须是 CloudDrive 虚拟绝对路径")
+        pp = lib["push_paths"]
+        if (not isinstance(pp, list) or len(pp) > 8
+                or any(not isinstance(x, str) or not x.startswith("/") or x.rstrip("/") == ""
+                       or ".." in x.split("/") or "\\" in x for x in pp)):
+            raise ValueError("push_paths 必须是 CloudDrive 虚拟绝对路径列表（最多 8 个，不能是根目录）")
         if lib["mode"] == "strm" and lib["strm_prefix"]:
             url(lib["strm_prefix"])
         if lib["enabled"]:
@@ -228,4 +233,5 @@ def load(path):
         config.get("sync", {}).setdefault(key, DEFAULT["sync"][key])
     for lib in config.get("libraries", []):
         lib.setdefault("mount_root", ""); lib.setdefault("output_mount_root", "")
+        lib.setdefault("push_paths", [])
     return validate(config, path.parent)

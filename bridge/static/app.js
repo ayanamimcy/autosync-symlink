@@ -37,6 +37,7 @@ function renderConfig(){
  $('#library-config').replaceChildren();$('#server-config').replaceChildren();
  for(const lib of cfg.libraries){const p=el('article','panel'),grid=el('div','form-grid');p.append(el('h3','',lib.name+' / '+lib.id));
   for(const [key,label,type] of [['source','视频源目录','text'],['output','软链接输出目录','text'],['cloud_path','CloudDrive 虚拟路径（可留空自动识别）','text'],['enabled','启用此媒体库','checkbox']]){const f=field(label,lib[key],type);f.input.addEventListener('input',()=>{lib[key]=type==='checkbox'?f.input.checked:f.input.value;});grid.append(f.label);}
+  {const f=field('额外推送路径（逗号分隔，可留空）',(lib.push_paths||[]).join(', '));f.input.addEventListener('input',()=>{lib.push_paths=f.input.value.split(',').map(x=>x.trim()).filter(Boolean);});grid.append(f.label);}
   p.append(grid,el('p','fine','保留现有目录和命名。Linux Plex/Jellyfin 可使用 symlink；Windows Plex 文件软链接存在兼容性限制。'));$('#library-config').append(p);
  }
  for(const server of cfg.servers){const p=el('article','panel'),grid=el('div','form-grid');p.append(el('h3','',server.kind.toUpperCase()+' / '+server.id));
