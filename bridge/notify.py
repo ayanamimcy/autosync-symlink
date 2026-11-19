@@ -1,5 +1,6 @@
 import json
 import ntpath
+import os
 import time
 from pathlib import Path
 from urllib.error import HTTPError
@@ -52,11 +53,70 @@ def send(server, rows, opener=urlopen):
                 raise ConnectionError("媒体变更通知失败")
 
 
+# A symlink whose target the mount cannot open yet is held back (and its source
+# directories re-listed) instead of letting the media server scan a dead link.
+MOUNT_WAIT_SECONDS = 15
+MOUNT_WAIT_ATTEMPTS = 40   # about 10 minutes, then the notice is sent anyway
+
+
+def target_ready(row, config, listed):
+    """True when the notice's output path does not point at a missing mount file.
+
+    The CD2 API (which the scan used) can know a new file before the FUSE mount
+    does: a mount on a different storage path (e.g. WebDAV to another CD2) has
+    its own directory cache, and looking up a single name does not refresh it.
+    Listing each directory from the library source down makes CD2 re-read them.
+    """
+    if row["action"] == "Deleted":
+        return True
+    path = row["path"]
+    try:
+        if not os.path.islink(path):
+            return True
+        target = os.readlink(path)
+    except OSError:
+        return True
+    if os.path.exists(target):
+        return True
+    lib = next((x for x in config["libraries"] if x["id"] == row["library"]), None)
+    if lib is None or not lib.get("source"):
+        return False
+    source, target = Path(lib["source"]), Path(target)
+    try:
+        parts = target.parent.relative_to(source).parts
+    except ValueError:
+        return False
+    folder = source
+    for part in ("",) + parts:
+        folder = folder/part if part else folder
+        if folder in listed:
+            continue
+        try:
+            os.listdir(folder)
+        except OSError:
+            break
+        listed.add(folder)
+    return os.path.exists(target)
+
+
 def deliver(state, config):
+    listed = set()   # directories re-listed during this round, shared by all servers
     for server in config["servers"]:
         if not server["enabled"]:
             continue
         rows = state.query("SELECT * FROM notices WHERE server=? AND next_at<=? ORDER BY id LIMIT 100",(server["id"],time.time()))
+        waiting, ready = [], []
+        for row in rows:
+            (ready if row["attempts"] >= MOUNT_WAIT_ATTEMPTS or target_ready(row,config,listed) else waiting).append(row)
+        for row in waiting:
+            state.execute("UPDATE notices SET attempts=attempts+1,next_at=? WHERE id=? AND version=?",
+                          (time.time()+MOUNT_WAIT_SECONDS,row["id"],row["version"]))
+        if any(row["attempts"] == 0 for row in waiting):
+            state.log("INFO",f"{server['id']}: {len(waiting)} 条通知的源文件挂载里还看不到，已刷新目录，稍后再发")
+        late = [row for row in ready if row["attempts"] >= MOUNT_WAIT_ATTEMPTS]
+        if late:
+            state.log("WARN",f"{server['id']}: {len(late)} 条通知等了约 {MOUNT_WAIT_ATTEMPTS*MOUNT_WAIT_SECONDS//60} 分钟挂载里仍看不到源文件，照常发送")
+        rows = ready
         if not rows:
             continue
         try:

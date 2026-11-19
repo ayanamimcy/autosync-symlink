@@ -336,6 +336,29 @@ class NoticeTests(Fixture):
         self.state.execute('UPDATE notices SET next_at=0')
         with patch('bridge.notify.send') as fn:deliver(self.state,self.config);self.assertEqual(fn.call_count,1)
         self.assertEqual(self.state.query('SELECT * FROM notices'),[])
+    def test_notice_waits_until_mount_shows_target(self):
+        self.enable(); src=self.file('Film/Movie.mkv'); self.engine.scan(self.lib)
+        hidden=src.with_name('.hidden'); src.rename(hidden)   # mount cache does not know the file yet
+        with patch('bridge.notify.send') as fn:deliver(self.state,self.config)
+        fn.assert_not_called()
+        row=self.state.query('SELECT * FROM notices')[0]
+        self.assertEqual(row['attempts'],1);self.assertGreater(row['next_at'],time.time())
+        self.state.execute('UPDATE notices SET next_at=0')
+        listed=[]
+        def listdir(path):
+            listed.append(Path(path))
+            if Path(path)==src.parent and hidden.exists():hidden.rename(src)   # listing refreshes the cache
+            return []
+        with patch('bridge.notify.os.listdir',side_effect=listdir),patch('bridge.notify.send') as fn:
+            deliver(self.state,self.config)
+        self.assertEqual(listed,[self.source,src.parent]);self.assertEqual(fn.call_count,1)
+        self.assertEqual(self.state.query('SELECT * FROM notices'),[])
+    def test_notice_sent_anyway_after_mount_wait(self):
+        self.enable(); src=self.file('Movie.mkv'); self.engine.scan(self.lib); src.unlink()
+        from bridge import notify
+        self.state.execute('UPDATE notices SET attempts=?',(notify.MOUNT_WAIT_ATTEMPTS,))
+        with patch('bridge.notify.send') as fn:deliver(self.state,self.config)
+        self.assertEqual(fn.call_count,1)
     def test_new_notice_during_delivery_is_not_lost(self):
         self.enable(); self.file('Movie.mkv'); self.engine.scan(self.lib)
         def concurrent_update(server,rows):
