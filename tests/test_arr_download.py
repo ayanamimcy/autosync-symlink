@@ -394,7 +394,11 @@ class WarmTests(Base):
         self.ticks()
         self.cloud.progress(self.folder, 2, 100.0, size=self.size)
         self.cloud.land(self.folder, {"Movie/Movie.mkv": self.size})
-        self.ticks(4, step=2)
+        # Stop at the pass that starts the pre-read: a fast thread may finish before one more pass.
+        for _ in range(6):
+            self.ticks(1, step=2)
+            if self.job("a" * 40)["status"] == "warming":
+                break
         self.assertEqual(self.job("a" * 40)["status"], "warming")
         self.assertEqual(self.d.row(self.job("a" * 40))["state"], "checkingDL")
 
