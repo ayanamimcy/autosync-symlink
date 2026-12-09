@@ -19,12 +19,12 @@ DEFAULT = {
              "metadata_verify_seconds": 3600,
              "delete_grace_seconds": 3600, "max_delete_fraction": 0.2,
              "allow_empty_cleanup": False, "metadata_max_mb": 32, "metadata_retries": 2,
-             "cloud_check_seconds": 600,
+             "cloud_check_seconds": 600, "full_scan_time": "",
              "exclude_directories": ["_trash", ".deletedByTMM", ".Trash", "$RECYCLE.BIN", "System Volume Information", "@Recycle", "#recycle"]},
     "libraries": [{"id": "pt", "name": "PT 媒体库", "enabled": False,
                    "source": "/mnt/clouddrive/pt", "output": "/srv/media/library/pt",
                    "mount_root": "", "output_mount_root": "",
-                   "cloud_path": "", "push_paths": [], "mode": "symlink", "strm_prefix": "",
+                   "cloud_path": "", "push_paths": [], "full_scan_interval_seconds": 0, "mode": "symlink", "strm_prefix": "",
                    "sentinel": ".media-bridge-ready"}],
     "servers": [
         {"id": "plex", "kind": "plex", "enabled": False,
@@ -119,6 +119,9 @@ def validate(c, data_dir=None):
                             ("metadata_retries", 0, 5), ("cloud_check_seconds", 0, 86400)]:
         if not integer(c["sync"][key], low, high):
             raise ValueError(f"{key} 必须是 {low}–{high} 之间的整数")
+    fst = c["sync"]["full_scan_time"]
+    if not isinstance(fst, str) or (fst and not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", fst)):
+        raise ValueError("full_scan_time 为空（按间隔）或 HH:MM（例如 04:00）")
     if 0 < c["sync"]["cloud_check_seconds"] < 60:
         raise ValueError("cloud_check_seconds 为 0（关闭）或 60–86400")
     if type(c["sync"]["max_delete_fraction"]) not in (int, float) or not 0 < c["sync"]["max_delete_fraction"] <= 1:
@@ -176,6 +179,9 @@ def validate(c, data_dir=None):
                 or any(not isinstance(x, str) or not x.startswith("/") or x.rstrip("/") == ""
                        or ".." in x.split("/") or "\\" in x for x in pp)):
             raise ValueError("push_paths 必须是 CloudDrive 虚拟绝对路径列表（最多 8 个，不能是根目录）")
+        fi = lib["full_scan_interval_seconds"]
+        if type(fi) is not int or not (fi == 0 or 3600 <= fi <= 2592000):
+            raise ValueError("full_scan_interval_seconds 为 0（用全局间隔）或 3600–2592000（30 天）")
         if lib["mode"] == "strm" and lib["strm_prefix"]:
             url(lib["strm_prefix"])
         if lib["enabled"]:
@@ -229,9 +235,9 @@ def load(path):
     for key in ("cleanup_enabled", "watch_mode", "watch_poll_seconds", "metadata_verify_seconds",
                 "scan_workers", "file_workers", "scan_on_startup", "scan_on_reconnect",
                 "scan_backend", "cloud_list_workers", "cloud_list_interval_ms",
-                "metadata_retries", "cloud_check_seconds"):
+                "metadata_retries", "cloud_check_seconds", "full_scan_time"):
         config.get("sync", {}).setdefault(key, DEFAULT["sync"][key])
     for lib in config.get("libraries", []):
         lib.setdefault("mount_root", ""); lib.setdefault("output_mount_root", "")
-        lib.setdefault("push_paths", [])
+        lib.setdefault("push_paths", []); lib.setdefault("full_scan_interval_seconds", 0)
     return validate(config, path.parent)

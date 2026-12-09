@@ -31,12 +31,14 @@ function renderConfig(){
   const f=field(label,cfg.sync[key],'number');f.input.min=String(min);f.input.max=String(max);f.input.step='1';f.input.required=true;
   f.input.addEventListener('input',()=>{cfg.sync[key]=Number(f.input.value);});$('#sync-config').append(f.label);
  }
+ {const f=field('定时全量扫描时刻（HH:MM，留空=只按间隔）',cfg.sync.full_scan_time);f.input.placeholder='04:00';f.input.pattern='([01][0-9]|2[0-3]):[0-5][0-9]';f.input.addEventListener('input',()=>{cfg.sync.full_scan_time=f.input.value.trim();});$('#sync-config').append(f.label);}
  for(const [key,label] of [['scan_on_startup','启动或应用配置后全量扫描'],['scan_on_reconnect','文件通知重连后全量补扫']]){
   const f=field(label,cfg.sync[key],'checkbox');f.input.addEventListener('input',()=>{cfg.sync[key]=f.input.checked;});$('#sync-config').append(f.label);
  }
  $('#library-config').replaceChildren();$('#server-config').replaceChildren();
  for(const lib of cfg.libraries){const p=el('article','panel'),grid=el('div','form-grid');p.append(el('h3','',lib.name+' / '+lib.id));
   for(const [key,label,type] of [['source','视频源目录','text'],['output','软链接输出目录','text'],['cloud_path','CloudDrive 虚拟路径（可留空自动识别）','text'],['enabled','启用此媒体库','checkbox']]){const f=field(label,lib[key],type);f.input.addEventListener('input',()=>{lib[key]=type==='checkbox'?f.input.checked:f.input.value;});grid.append(f.label);}
+  {const f=field('全量扫描间隔（秒，0=用全局；604800=每周）',lib.full_scan_interval_seconds??0,'number');f.input.min='0';f.input.max='2592000';f.input.step='1';f.input.addEventListener('input',()=>{lib.full_scan_interval_seconds=Number(f.input.value);});grid.append(f.label);}
   {const f=field('额外推送路径（逗号分隔，可留空）',(lib.push_paths||[]).join(', '));f.input.addEventListener('input',()=>{lib.push_paths=f.input.value.split(',').map(x=>x.trim()).filter(Boolean);});grid.append(f.label);}
   p.append(grid,el('p','fine','保留现有目录和命名。Linux Plex/Jellyfin 可使用 symlink；Windows Plex 文件软链接存在兼容性限制。'));$('#library-config').append(p);
  }

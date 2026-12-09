@@ -1,5 +1,6 @@
 import collections
 import copy
+import datetime
 from pathlib import Path, PurePosixPath
 import threading
 import time
@@ -37,6 +38,9 @@ class Service:
         self.push_paths = {}
         self.discover_error = None
         self.last_results = {}
+        # Periodic full scans: when each library was last queued by the timer (wall clock),
+        # and the service start, which stands in for a library that was never fully scanned.
+        self.full_queued, self.started = {}, time.time()
         self.busy = False
         self.activity = None
         self.transfers = Transfers(self.state)
@@ -98,6 +102,22 @@ class Service:
                     merged |= self.pending.pop(key)["reasons"]
                 add((lib,""), merged); return
             add((lib,scope), {reason})
+
+    def full_due(self, lib, now):
+        """Whether the periodic full scan of a library is due at wall-clock time `now`.
+
+        Counted from the last full scan in the state database, so a restart does not
+        reset the timer; libraries can have their own interval; with sync.full_scan_time
+        ("HH:MM") the scan waits for that time of day, every round(interval / 1 day) days."""
+        interval = lib["full_scan_interval_seconds"] or self.config["sync"]["interval_seconds"]
+        base = max(self.state.last_full_scan_start(lib["id"]) or 0, self.full_queued.get(lib["id"], 0)) or self.started
+        at = self.config["sync"]["full_scan_time"]
+        if not at:
+            return now-base >= interval
+        hours, minutes = map(int, at.split(":"))
+        shift = datetime.timedelta(hours=hours, minutes=minutes)
+        day = lambda t: (datetime.datetime.fromtimestamp(t)-shift).date()  # the scan day starts at HH:MM
+        return (day(now)-day(base)).days >= max(1, round(interval/86400))
 
     def reconnected(self, reason="定时全量扫描"):
         # The monitor thread must not wait for the worker's long scan lock.
@@ -298,16 +318,22 @@ class Service:
             self.state.log("INFO","配置已保存并应用；Web 监听地址或端口变化需重启")
 
     def run(self):
-        next_scan = 0 if self.config["sync"]["scan_on_startup"] else time.monotonic()+self.config["sync"]["interval_seconds"]
-        next_transfer, next_discover = 0,0
+        if self.config["sync"]["scan_on_startup"]:
+            self.reconnected("启动全量扫描")
+        next_full, next_transfer, next_discover = 0,0,0
         while not self.stop_event.is_set():
             try:
                 with self.lock:
                     now = time.monotonic()
                     if now >= next_discover:
                         self.discover(); next_discover = now+300
-                    if now >= next_scan:
-                        self.reconnected("定时全量扫描"); next_scan = now+self.config["sync"]["interval_seconds"]
+                    if now >= next_full:
+                        next_full = now+60
+                        wall = time.time()
+                        for lib in self.config["libraries"]:
+                            if lib["enabled"] and self.full_due(lib, wall):
+                                self.full_queued[lib["id"]] = wall
+                                self.schedule(lib["id"], "", "定时全量扫描")
                     item = None
                     with self.queue_lock:
                         if self.queue:
@@ -330,7 +356,6 @@ class Service:
                         try:
                             if action == "config":
                                 self.save_config(options["config"])
-                                next_scan = time.monotonic()+self.config["sync"]["interval_seconds"]
                                 result = {"applied":True, "restart_needed":"Web 监听地址/端口修改后需重启"}
                             else:
                                 result = self.perform(action,library,**options)

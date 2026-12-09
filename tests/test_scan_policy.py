@@ -32,9 +32,64 @@ class ScanPolicyTests(Fixture):
 
     def test_periodic_scan_is_scheduled_after_the_complete_interval(self):
         service = self.service()
-        with patch('bridge.service.time.monotonic', side_effect=[100, 43301, 43301]):
+        service.started = 1000
+        self.assertFalse(service.full_due(service.config['libraries'][0], 1000+43199))
+        with patch('bridge.service.time.time', return_value=1000+43200):
             self.run_once(service)
         self.assertEqual(set(service.pending), {('pt', '')})
+        # Queued once: the next loop does not queue it again before another interval.
+        self.assertFalse(service.full_due(service.config['libraries'][0], 1000+43200+60))
+
+    def full_scan(self, service, started):
+        service.state.execute("INSERT INTO scans(library,scope,started,finished,status) VALUES('pt','',?,?,'complete')",
+                              (started, started+60))
+
+    def test_interval_counts_from_the_last_full_scan_not_the_restart(self):
+        service = self.service()
+        lib = service.config['libraries'][0]
+        self.full_scan(service, 1000)
+        service.started = 40000  # restarted later: the timer must not start over
+        self.assertFalse(service.full_due(lib, 1000+43199))
+        self.assertTrue(service.full_due(lib, 1000+43200))
+
+    def test_library_interval_overrides_the_global_one(self):
+        service = self.service()
+        lib = service.config['libraries'][0]
+        lib['full_scan_interval_seconds'] = 7*86400
+        self.full_scan(service, 1000)
+        self.assertFalse(service.full_due(lib, 1000+6*86400))
+        self.assertTrue(service.full_due(lib, 1000+7*86400))
+
+    def test_fixed_time_of_day(self):
+        import datetime
+        service = self.service()
+        lib = service.config['libraries'][0]
+        service.config['sync'].update(full_scan_time='04:00', interval_seconds=86400)
+        ts = lambda *a: datetime.datetime(2026, 12, *a).timestamp()
+        self.full_scan(service, ts(9, 13, 39))  # last one ran in the afternoon
+        self.assertFalse(service.full_due(lib, ts(9, 23, 0)))
+        self.assertFalse(service.full_due(lib, ts(10, 3, 59)))
+        self.assertTrue(service.full_due(lib, ts(10, 4, 0)))
+        self.full_scan(service, ts(10, 5, 15))  # started late behind other libraries
+        self.assertFalse(service.full_due(lib, ts(11, 3, 59)))
+        self.assertTrue(service.full_due(lib, ts(11, 4, 0)))
+        lib['full_scan_interval_seconds'] = 7*86400
+        self.assertFalse(service.full_due(lib, ts(16, 4, 0)))
+        self.assertTrue(service.full_due(lib, ts(17, 4, 0)))
+
+    def test_schedule_fields_are_validated_and_migrated(self):
+        config = copy.deepcopy(self.config)
+        del config['sync']['full_scan_time']; del config['libraries'][0]['full_scan_interval_seconds']
+        path = self.data/'legacy2.json'; atomic_json(path, config)
+        upgraded = load(path)
+        self.assertEqual(upgraded['sync']['full_scan_time'], '')
+        self.assertEqual(upgraded['libraries'][0]['full_scan_interval_seconds'], 0)
+        for value in ('4:00', '24:00', '04:60', 400, None):
+            invalid = copy.deepcopy(DEFAULT); invalid['sync']['full_scan_time'] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):validate(invalid)
+        for value in (-1, 60, 2592001, 1.5, True):
+            invalid = copy.deepcopy(DEFAULT); invalid['libraries'][0]['full_scan_interval_seconds'] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):validate(invalid)
 
     def test_default_startup_still_schedules_full_scan(self):
         service = self.service(startup=True)

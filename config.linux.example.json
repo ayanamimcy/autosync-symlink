@@ -40,7 +40,8 @@
     "cloud_list_workers": 2,
     "cloud_list_interval_ms": 500,
     "metadata_retries": 2,
-    "cloud_check_seconds": 600
+    "cloud_check_seconds": 600,
+    "full_scan_time": ""
   },
   "libraries": [
     {
@@ -53,6 +54,7 @@
       "output_mount_root": "",
       "cloud_path": "/115/pt/movie",
       "push_paths": [],
+      "full_scan_interval_seconds": 0,
       "mode": "symlink",
       "strm_prefix": "",
       "sentinel": ".media-bridge-ready"
@@ -67,6 +69,7 @@
       "output_mount_root": "",
       "cloud_path": "/115/pt/tv",
       "push_paths": [],
+      "full_scan_interval_seconds": 0,
       "mode": "symlink",
       "strm_prefix": "",
       "sentinel": ".media-bridge-ready"
@@ -81,6 +84,7 @@
       "output_mount_root": "",
       "cloud_path": "/115/pt/bangumi",
       "push_paths": [],
+      "full_scan_interval_seconds": 0,
       "mode": "symlink",
       "strm_prefix": "",
       "sentinel": ".media-bridge-ready"
