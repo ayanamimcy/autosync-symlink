@@ -120,3 +120,56 @@ class Arr:
             return False
         self.call(f"/api/v3/history/failed/{int(records[0]['id'])}", "POST")
         return True
+
+
+class Qbittorrent:
+    """The real qBittorrent (behind gluetun) that takes over torrents 115 cannot fetch instantly."""
+
+    GONE = ("error", "missingFiles")
+
+    def __init__(self, bt, timeout=15):
+        self.url, self.timeout = bt["url"].rstrip("/"), timeout
+        self.username, self.password = bt["username"], secret(bt["password"])
+        self.opener, self.logged_in = None, False
+
+    def _open(self, path, form=None):
+        data = urlencode(form or {}).encode() if form is not None else None
+        req = Request(self.url + "/api/v2/" + path, data=data, headers={"Referer": self.url})
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                return response.read(4 * 1024 * 1024).decode("utf-8", "replace")
+        except HTTPError as error:
+            error.close()
+            raise UpstreamError(f"qB HTTP {error.code}；{path}") from None
+        except OSError as error:
+            raise UpstreamError(f"qB {path} 异常（{type(error).__name__}）") from None
+
+    def call(self, path, form=None):
+        if not self.logged_in:
+            from http.cookiejar import CookieJar
+            from urllib.request import HTTPCookieProcessor
+            self.opener = build_opener(HTTPCookieProcessor(CookieJar()), NoRedirect())
+            if self._open("auth/login", {"username": self.username, "password": self.password}).strip() == "Fails.":
+                raise UpstreamError("qB 登录失败（用户名或密码）")
+            self.logged_in = True
+        return self._open(path, form)
+
+    def add(self, link, save_path, category):
+        try:
+            self.call("torrents/createCategory", {"category": category})
+        except UpstreamError as error:
+            if "HTTP 409" not in str(error):
+                raise
+        # The answer differs between qB versions; the caller checks info() instead.
+        self.call("torrents/add", {"urls": link, "savepath": save_path, "category": category,
+                                   "autoTMM": "false", "paused": "false", "stopped": "false"})
+
+    def info(self, infohash):
+        try:
+            rows = json.loads(self.call("torrents/info", {"hashes": infohash}) or "[]")
+        except ValueError:
+            raise UpstreamError("qB torrents/info 回复不是 JSON") from None
+        return rows[0] if rows else None
+
+    def delete(self, infohash, delete_files):
+        self.call("torrents/delete", {"hashes": infohash, "deleteFiles": "true" if delete_files else "false"})

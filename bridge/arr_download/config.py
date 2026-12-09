@@ -57,6 +57,24 @@ def load(path):
         warm.setdefault(key, default)
         if type(warm[key]) is not int or not low <= warm[key] <= high:
             raise ValueError(f"warm.{key} 应为 {low}–{high} 之间的整数")
+    bt = c.setdefault("bt", {})
+    if not isinstance(bt, dict):
+        raise ValueError("bt 必须是对象")
+    bt.setdefault("enabled", False)
+    if type(bt["enabled"]) is not bool:
+        raise ValueError("bt.enabled 必须为布尔值")
+    bt.setdefault("category", "arr-bt")
+    bt.setdefault("save_root", warm["mount_root"])
+    bt.setdefault("after_seconds", 300)
+    if type(bt["after_seconds"]) is not int or not 0 <= bt["after_seconds"] <= 86400:
+        raise ValueError("bt.after_seconds 应为 0–86400 之间的整数")
+    if bt["enabled"]:
+        http_url(bt.get("url", ""))
+        if not bt.get("username") or not secret(bt.get("password", "")):
+            raise ValueError("bt 需要 qBittorrent 的 username 和 password")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", bt["category"]) or bt["category"] in categories:
+            raise ValueError("bt.category 必须是名称，且不能和离线分类相同")
+        remote_path(bt["save_root"])
     arr = c.setdefault("arr", [])
     if not isinstance(arr, list):
         raise ValueError("arr 必须是列表")

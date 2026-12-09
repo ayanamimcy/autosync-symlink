@@ -37,6 +37,15 @@
     "timeout_seconds": 1800,
     "retry_seconds": 60
   },
+  "bt": {
+    "enabled": false,
+    "url": "http://gluetun:8080",
+    "username": "admin",
+    "password": "${QB_PASSWORD}",
+    "category": "arr-bt",
+    "save_root": "/downloads",
+    "after_seconds": 300
+  },
   "poll_seconds": 10,
   "settle_seconds": 30,
   "timeout_seconds": 86400,

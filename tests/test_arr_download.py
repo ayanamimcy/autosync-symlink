@@ -586,6 +586,149 @@ class HttpTests(Base):
         self.assertEqual(self.call("/healthz"), {"ok": True})
 
 
+class FakeQb:
+    """The real qBittorrent: torrents by infohash, moved onto the mount when finished."""
+
+    def __init__(self):
+        self.torrents, self.calls = {}, []
+        self.lose = False  # qB never lists what is added
+
+    def __call__(self, bt):
+        return self
+
+    def add(self, link, save_path, category):
+        self.calls.append(("add", magnet(link), save_path, category))
+        if self.lose:
+            return
+        self.torrents.setdefault(magnet(link), {"hash": magnet(link), "progress": 0.0, "state": "metaDL",
+                                                "num_seeds": 0, "dlspeed": 0, "save_path": save_path,
+                                                "content_path": "/downloads/incomplete/x"})
+
+    def info(self, infohash):
+        return copy.deepcopy(self.torrents.get(infohash))
+
+    def delete(self, infohash, delete_files):
+        self.calls.append(("delete", infohash, delete_files))
+        self.torrents.pop(infohash, None)
+
+
+class BtTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.qb = FakeQb()
+        self.cfg["bt"] = {"enabled": True, "url": "http://gluetun:8080", "username": "u", "password": "p",
+                          "category": "arr-bt", "save_root": "/mnt/115/pt/download", "after_seconds": 300}
+        self.d = Downloader(self.cfg, self.store, lambda _: self.cloud, self.arr, lambda: self.time, self.qb)
+
+    def start(self):
+        job = self.d.submit({"category": "radarr"}, torrent())
+        self.offline = "/115open/pt/download/.arr-offline/" + job["hash"]
+        self.ticks()
+        self.cloud.progress(self.offline, 1, 5.0)
+        return job["hash"]
+
+    def test_instant_offline_never_touches_qb(self):
+        h = self.start()
+        self.cloud.progress(self.offline, 2, 100.0)
+        self.ticks()
+        self.cloud.land(self.offline, {"Show.S01E01.mkv": 3 * MB})
+        self.ticks(3, step=2)
+        self.assertEqual(self.job(h)["status"], "ready")
+        self.assertEqual(self.qb.calls, [])
+
+    def test_slow_offline_races_qb_and_qb_wins(self):
+        h = self.start()
+        self.ticks(1, step=298)
+        self.ticks()
+        self.assertEqual(self.qb.calls, [])
+        self.ticks()
+        self.assertEqual(self.qb.calls, [("add", h, "/mnt/115/pt/download/.arr-bt/" + h, "arr-bt")])
+        self.qb.torrents[h].update(progress=0.5, state="downloading", num_seeds=7, dlspeed=4 * MB)
+        self.ticks()
+        job = self.job(h)
+        self.assertEqual(job["status"], "downloading")
+        self.assertAlmostEqual(job["progress"], 0.495)
+        self.assertIn("115 离线下载中 5%", job["message"])
+        self.assertIn("qB 50%，4.0 MB/s，7 个做种", job["message"])
+        self.assertEqual(self.d.row(job)["dlspeed"], 4 * MB)
+        # Finished but still moving onto the mount: not yet.
+        self.qb.torrents[h].update(progress=1.0, state="moving")
+        self.ticks()
+        self.assertEqual(self.job(h)["status"], "downloading")
+        bt = "/115open/pt/download/.arr-bt/" + h
+        self.qb.torrents[h].update(state="stalledUP", content_path="/mnt/115/pt/download/.arr-bt/" + h + "/Show & 电影")
+        self.ticks()
+        job = self.job(h)
+        self.assertEqual((job["status"], job["via"], job["bt"]), ("verifying", "bt", "done"))
+        self.assertIn(("remove_offline", h, "/115open"), self.cloud.calls)
+        self.assertIn(("delete", h, False), self.qb.calls)  # keeps the files it moved to 115
+        # Still uploading through CD2: listed as local until 115 has it.
+        self.cloud.land(bt, {"Show & 电影/Show.S01E01.mkv": 3 * MB})
+        self.cloud.files[bt + "/Show & 电影/Show.S01E01.mkv"]["local"] = True
+        self.ticks(3, step=2)
+        self.assertEqual(self.job(h)["status"], "verifying")
+        self.cloud.files[bt + "/Show & 电影/Show.S01E01.mkv"]["local"] = False
+        self.ticks(3, step=2)
+        done = self.job(h)
+        self.assertEqual(done["status"], "ready")
+        row = self.d.row(done)
+        self.assertEqual(row["content_path"], "/downloads/.arr-bt/" + h + "/Show & 电影")
+        self.d.remove([h], delete_data=True)
+        self.ticks()
+        self.assertEqual([c for c in self.cloud.calls if c[0] == "delete"], [("delete", bt)])
+
+    def test_offline_finishing_first_drops_qb_with_its_data(self):
+        h = self.start()
+        self.ticks(1, step=301)
+        self.ticks()
+        self.qb.torrents[h].update(progress=0.3, state="downloading")
+        self.cloud.progress(self.offline, 2, 100.0)
+        self.ticks()
+        job = self.job(h)
+        self.assertEqual((job["status"], job["bt"]), ("verifying", "dropped"))
+        self.assertIn(("delete", h, True), self.qb.calls)
+        self.cloud.land(self.offline, {"Show.S01E01.mkv": 3 * MB})
+        self.ticks(3, step=2)
+        self.assertEqual(self.d.row(self.job(h))["save_path"], "/downloads/.arr-offline/" + h)
+
+    def test_offline_failure_goes_to_qb_at_once_and_both_failing_fails(self):
+        h = self.start()
+        self.cloud.progress(self.offline, 3)
+        self.ticks()
+        self.assertEqual(len([c for c in self.qb.calls if c[0] == "add"]), 1)
+        self.assertEqual(self.job(h)["status"], "downloading")
+        self.assertEqual(self.arr.failed, [])
+        self.qb.torrents[h]["state"] = "error"
+        self.ticks(2)
+        job = self.job(h)
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("qB 也失败", job["message"])
+        self.assertEqual(self.arr.failed, [h])
+
+    def test_lost_qb_add_is_repeated_then_given_up(self):
+        h = self.start()
+        self.ticks(1, step=301)
+        self.ticks()
+        self.qb.torrents.clear()
+        self.qb.lose = True
+        self.ticks()
+        self.assertEqual(len([c for c in self.qb.calls if c[0] == "add"]), 2)
+        self.ticks(1, step=121)
+        self.ticks()
+        job = self.job(h)
+        self.assertEqual((job["status"], job["bt"]), ("downloading", "failed"))  # 115 still running
+        self.assertIn("qB 失败", job["message"])
+
+    def test_arr_removal_drops_qb_torrent(self):
+        h = self.start()
+        self.ticks(1, step=301)
+        self.ticks()
+        self.d.remove([h], delete_data=False)
+        self.ticks()
+        self.assertIn(("delete", h, True), self.qb.calls)
+        self.assertNotEqual(self.job(h)["bt"], "active")
+
+
 class ConfigTests(unittest.TestCase):
     def test_old_key_names_are_accepted_and_retired_keys_reported(self):
         cfg = config()
@@ -610,6 +753,22 @@ class ConfigTests(unittest.TestCase):
                            {"password": "short"}):
                 p.write_text(json.dumps({**cfg, **change}))
                 with self.subTest(change=change), self.assertRaises(ValueError):
+                    load(p)
+
+    def test_bt_settings(self):
+        cfg = {**config(), "port": 8097}
+        del cfg["retired_keys"]
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "config.json"
+            p.write_text(json.dumps(cfg))
+            self.assertEqual(load(p)["bt"], {"enabled": False, "category": "arr-bt", "save_root": "/downloads",
+                                             "after_seconds": 300})
+            good = {"enabled": True, "url": "http://gluetun:8080", "username": "u", "password": "p"}
+            p.write_text(json.dumps({**cfg, "bt": good}))
+            self.assertTrue(load(p)["bt"]["enabled"])
+            for bad in ({"password": ""}, {"category": "radarr"}, {"url": "http://u:p@qb"}, {"after_seconds": -1}):
+                p.write_text(json.dumps({**cfg, "bt": {**good, **bad}}))
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
                     load(p)
 
 

@@ -1,7 +1,10 @@
 """115 offline downloads presented to Radarr/Sonarr as a qBittorrent client.
 
-There is no real torrent client behind this: every state comes from the CD2
-offline task list and from the files that actually landed in the job folder.
+115 offline comes first. With `bt` enabled, a torrent 115 has not finished
+within bt.after_seconds (it was not instant) also goes to the real qBittorrent,
+which moves the finished files onto the CD2 mount; whichever finishes first is
+used and the other is dropped. Every state comes from the CD2 offline task list,
+from qB, and from the files that actually landed in the job folder.
 """
 import json
 import os
@@ -12,10 +15,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from bridge.arr_import.cloud import OperationRejected
-from .clients import Arr, OfflineCloud, UpstreamError
+from .clients import Arr, OfflineCloud, Qbittorrent, UpstreamError
 from .metadata import magnet, magnet_parts, metainfo, offline_magnet
 
 ACTIVE = ("queued", "downloading", "verifying", "warming")
+# qB states in which a finished torrent's files are not yet (or no longer) in place.
+BUSY = ("moving", "checkingUP", "checkingDL", "checkingResumeData", "metaDL", "forcedMetaDL", "allocating", "missingFiles", "error")
+MB = 1024 * 1024
 # Fields changed by Arr requests. The worker never overwrites them with a stale copy.
 CLIENT_FIELDS = ("removed", "category", "tags")
 SUBMIT_GRACE = 600
@@ -101,9 +107,11 @@ def complete(job, files):
 
 
 class Downloader:
-    def __init__(self, config, store, cloud_factory=OfflineCloud, arr_factory=Arr, clock=time.time):
+    def __init__(self, config, store, cloud_factory=OfflineCloud, arr_factory=Arr, clock=time.time,
+                 qb_factory=Qbittorrent):
         self.config, self.store, self.clock = config, store, clock
         self.cloud_factory, self.arr_factory = cloud_factory, arr_factory
+        self.qb_factory, self._qb = qb_factory, None
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.thread = None
@@ -112,11 +120,24 @@ class Downloader:
         self.warm_pool = None  # created on first use, only when pre-read is enabled
 
     # Paths -----------------------------------------------------------------
-    def folder(self, infohash):
-        return self.config["cloud_download_root"] + "/.arr-offline/" + infohash
+    # 115 offline lands in .arr-offline/<hash>, qB in .arr-bt/<hash>: the loser never mixes into the winner.
+    @staticmethod
+    def sub(job):
+        return "/.arr-bt/" if job.get("via") == "bt" else "/.arr-offline/"
 
-    def arr_folder(self, infohash):
-        return self.config["arr_download_root"] + "/.arr-offline/" + infohash
+    def folder(self, infohash, sub="/.arr-offline/"):
+        return self.config["cloud_download_root"] + sub + infohash
+
+    def arr_folder(self, infohash, sub="/.arr-offline/"):
+        return self.config["arr_download_root"] + sub + infohash
+
+    def qb(self):
+        if self._qb is None:
+            self._qb = self.qb_factory(self.config["bt"])
+        return self._qb
+
+    def bt_enabled(self):
+        return self.config.get("bt", {}).get("enabled", False)
 
     # Requests from Arr -----------------------------------------------------
     def submit(self, values, torrent=None):
@@ -176,6 +197,8 @@ class Downloader:
             job = self.store.get(infohash)
             if not job or job["status"] != "failed":
                 raise ValueError("只能重试失败的任务")
+            for key in ("offline_dead", "bt", "bt_error", "bt_added", "via"):
+                job.pop(key, None)
             job.update(status="downloading" if job["submitted"] else "queued", errors=0,
                        added=self.clock(), message="已安排重试", notify=False, record_cleared=False)
             job.pop("stable_since", None)
@@ -189,6 +212,10 @@ class Downloader:
 
     # Worker ----------------------------------------------------------------
     def fail(self, job, message):
+        try:
+            self.drop_bt(job)
+        except UpstreamError:
+            pass  # A leftover qB torrent only costs disk; the failure itself must be recorded.
         # Arr no longer tracks a removed item: never mark its grab failed.
         job.update(status="failed", message=message, notify=bool(self.instance(job)) and not job.get("removed"),
                    notify_attempts=0)
@@ -207,7 +234,12 @@ class Downloader:
             if not any(r["hash"] == job["hash"] for r in cloud.offline(folder)):
                 if job["submitted"]:
                     if now - job["submitted_at"] > SUBMIT_GRACE:
-                        self.fail(job, "已提交但 115 离线列表中没有该任务；在 CD2 中核实后重试")
+                        reason = "已提交但 115 离线列表中没有该任务；在 CD2 中核实后重试"
+                        if self.bt_enabled():
+                            job.update(status="downloading", offline_dead=reason)
+                            self.start_bt(job, now)
+                        else:
+                            self.fail(job, reason)
                     return
                 # Persist the intent first: a lost reply is reconciled by listing, never resubmitted.
                 job.update(submitted=True, submitted_at=now, message="已提交 115 离线")
@@ -217,7 +249,12 @@ class Downloader:
                 except OperationRejected as error:
                     job["submitted"] = False
                     if job.get("record_cleared"):
-                        self.fail(job, "115 拒绝离线任务（" + str(error) + "；配额、链接无效或资源不可用）")
+                        reason = "115 拒绝离线任务（" + str(error) + "；配额、链接无效或资源不可用）"
+                        if self.bt_enabled():
+                            job.update(status="downloading", offline_dead=reason)
+                            self.start_bt(job, now)
+                        else:
+                            self.fail(job, reason)
                         return
                     # Usually an earlier offline record of the same infohash ("任务已存在"):
                     # drop that record, keeping any files, and submit again on the next pass.
@@ -226,23 +263,10 @@ class Downloader:
                 return
             job.update(submitted=True, status="downloading")
         if job["status"] == "downloading":
-            row = next((r for r in cloud.offline(folder) if r["hash"] == job["hash"]), None)
-            if not row:
-                self.fail(job, "115 离线任务已不存在")
+            if not self.download(job, cloud, folder, now):
                 return
-            if row["name"] and job["name"] == job["hash"]:
-                job["name"] = row["name"]
-            if row["size"] and not job["size"]:
-                job["size"] = row["size"]
-            if row["status"] == 3:
-                self.fail(job, "115 离线下载失败")
-                return
-            if row["status"] != 2:
-                job.update(progress=min(max(row["percent"], 0.0), 100.0) / 100 * 0.99, peers=row["peers"],
-                           message="115 离线下载中" if row["status"] == 1 else "115 离线排队中")
-                return
-            job.update(status="verifying", progress=0.99, message="离线完成；核验离线目录")
         if job["status"] == "verifying":
+            folder = self.folder(job["hash"], self.sub(job))
             files = cloud.walk(folder) or {}
             if not complete(job, files):
                 job.pop("stable_since", None)
@@ -264,6 +288,96 @@ class Downloader:
         if job["status"] == "warming":
             self.warm(job, now)
 
+    def download(self, job, cloud, folder, now):
+        """115 offline and, once 115 proved not instant, qB in parallel. True when one of them finished."""
+        row = None
+        if not job.get("offline_dead"):
+            row = next((r for r in cloud.offline(folder) if r["hash"] == job["hash"]), None)
+            if not row:
+                job["offline_dead"] = "115 离线任务已不存在"
+            elif row["status"] == 3:
+                job["offline_dead"], row = "115 离线下载失败", None
+        if row:
+            if row["name"] and job["name"] == job["hash"]:
+                job["name"] = row["name"]
+            if row["size"] and not job["size"]:
+                job["size"] = row["size"]
+            if row["status"] == 2:
+                if job.get("bt") == "active":
+                    self.qb().delete(job["hash"], True)  # incomplete data only; nothing reached the mount
+                    job["bt"] = "dropped"
+                job.update(status="verifying", progress=0.99, message="115 离线完成；核验离线目录")
+                return True
+        torrent = self.poll_bt(job, now)
+        if torrent is not None and self.bt_finished(job, torrent):
+            if row:
+                cloud.remove_offline(job["hash"], self.config["account_root"])  # nothing landed yet
+                job["submitted"] = False
+            self.qb().delete(job["hash"], False)  # files stay on 115; no seeding
+            job.update(bt="done", via="bt", status="verifying", progress=0.99,
+                       message="qB 下载完成并已移到 115；等待 CD2 上传完成并核验")
+            return True
+        after = self.config.get("bt", {}).get("after_seconds", 0)
+        if (job.get("bt") is None and self.bt_enabled()
+                and (job.get("offline_dead") or now - job.get("submitted_at", now) >= after)):
+            self.start_bt(job, now)
+            return False
+        if job.get("offline_dead") and job.get("bt") in (None, "failed"):
+            extra = "；qB 也失败：" + job.get("bt_error", "") if job.get("bt") == "failed" else ""
+            self.fail(job, job["offline_dead"] + extra)
+            return False
+        parts, progress, peers = [], 0.0, 0
+        if row:
+            progress, peers = min(max(row["percent"], 0.0), 100.0) / 100, row["peers"]
+            parts.append(f"115 离线{'下载中' if row['status'] == 1 else '排队中'} {progress:.0%}")
+        elif job.get("offline_dead"):
+            parts.append(job["offline_dead"])
+        if torrent is not None:
+            progress, peers = max(progress, torrent.get("progress", 0.0)), max(peers, torrent.get("num_seeds", 0))
+            parts.append(f"qB {torrent.get('progress', 0.0):.0%}，{torrent.get('dlspeed', 0) / MB:.1f} MB/s，"
+                         f"{torrent.get('num_seeds', 0)} 个做种（{torrent.get('state', '')}）")
+        elif job.get("bt") == "failed":
+            parts.append("qB 失败：" + job.get("bt_error", ""))
+        job.update(progress=min(progress, 1.0) * 0.99, peers=peers, dlspeed=torrent.get("dlspeed", 0) if torrent else 0,
+                   message="；".join(parts) or "115 离线排队中")
+        return False
+
+    def bt_target(self, job):
+        return self.config["bt"]["save_root"] + "/.arr-bt/" + job["hash"]
+
+    def start_bt(self, job, now):
+        # Persist first: a restart after a lost reply finds the torrent in qB instead of adding it twice.
+        job.update(bt="active", bt_added=now, message="115 未秒传，已同时交给 qB 下载")
+        self.persist(job)
+        self.qb().add(job["magnet"], self.bt_target(job), self.config["bt"]["category"])
+
+    def poll_bt(self, job, now):
+        if job.get("bt") != "active":
+            return None
+        torrent = self.qb().info(job["hash"])
+        if torrent is None:
+            if now - job.get("bt_added", now) > SUBMIT_GRACE / 5:
+                job.update(bt="failed", bt_error="qB 中没有这个种子（添加失败或被手动删除）")
+            else:
+                # Not listed yet: the add may have been lost. qB ignores a second add of the same infohash.
+                self.qb().add(job["magnet"], self.bt_target(job), self.config["bt"]["category"])
+            return None
+        if torrent.get("state") in Qbittorrent.GONE:
+            self.qb().delete(job["hash"], True)
+            job.update(bt="failed", bt_error="qB 状态 " + torrent["state"])
+            return None
+        return torrent
+
+    def bt_finished(self, job, torrent):
+        target = self.bt_target(job)
+        return (torrent.get("progress", 0) >= 1 and torrent.get("state") not in BUSY
+                and (torrent.get("content_path", "") + "/").startswith(target + "/"))
+
+    def drop_bt(self, job):
+        if job.get("bt") == "active":
+            self.qb().delete(job["hash"], True)
+            job["bt"] = "dropped"
+
     def warm(self, job, now):
         w = self.config["warm"]
         future = self.warmers.get(job["hash"])
@@ -274,7 +388,7 @@ class Downloader:
                 return
             if now < job.get("warm_next", 0):
                 return
-            base = w["mount_root"] + "/.arr-offline/" + job["hash"]
+            base = w["mount_root"] + self.sub(job) + job["hash"]
             videos = [(base + "/" + rel, size) for rel, size, _ in job["fingerprint"]
                       if posixpath.splitext(rel)[1].lower() in VIDEOS and size >= 50 * LARGE]
             job["warm_attempts"] = job.get("warm_attempts", 0) + 1
@@ -304,10 +418,12 @@ class Downloader:
             # Stops a running offline task and lets a later re-grab submit the same infohash.
             cloud.remove_offline(job["hash"], self.config["account_root"])
             job["submitted"] = False
+        self.drop_bt(job)
         if job.get("remove_data"):
-            folder = self.folder(job["hash"])
-            if cloud.get_file(folder):
-                cloud.delete(folder)
+            for sub in ("/.arr-offline/", "/.arr-bt/"):
+                folder = self.folder(job["hash"], sub)
+                if cloud.get_file(folder):
+                    cloud.delete(folder)
             job.update(remove_data=False, message="已按 Arr 请求删除离线目录（进入网盘回收站）")
 
     def notify(self, job):
@@ -327,7 +443,7 @@ class Downloader:
 
     def step(self, job):
         cloud = None
-        if job.get("removed") and (job.get("submitted") or job.get("remove_data")):
+        if job.get("removed") and (job.get("submitted") or job.get("remove_data") or job.get("bt") == "active"):
             cloud = self.cloud_factory(self.config["cloud"])
             self.cleanup(job, cloud)
         if job.get("notify") and job.get("removed"):
@@ -341,7 +457,8 @@ class Downloader:
         for candidate in self.store.all():
             if self.stop.is_set():
                 break
-            cleanup = candidate.get("removed") and (candidate.get("submitted") or candidate.get("remove_data"))
+            cleanup = candidate.get("removed") and (candidate.get("submitted") or candidate.get("remove_data")
+                                                    or candidate.get("bt") == "active")
             if not (candidate["status"] in ACTIVE and not candidate.get("removed") or cleanup or candidate.get("notify")):
                 continue
             if not self.config["enabled"] and not cleanup:
@@ -356,7 +473,7 @@ class Downloader:
                 if job["errors"] >= self.config["max_errors"]:
                     if cleanup:
                         # Cleanup after Arr removed the item; the download itself is unaffected.
-                        job.update(remove_data=False, submitted=False, errors=0,
+                        job.update(remove_data=False, submitted=False, bt=None, errors=0,
                                    message="清理离线记录或目录失败，已放弃：" + detail + "（检查 CD2 令牌的删除权限）")
                     else:
                         self.fail(job, "连续出错：" + detail)
@@ -397,13 +514,13 @@ class Downloader:
     # qB views --------------------------------------------------------------
     def paths(self, job):
         """(save_path, content_path) as Arr sees them."""
-        base = self.arr_folder(job["hash"])
+        base = self.arr_folder(job["hash"], self.sub(job))
         if job["status"] != "ready":
             return base, base + "/" + job["name"]
         if job.get("content"):
             return base, base + "/" + job["content"]
         # Several top-level entries: present the job folder itself as the content.
-        return self.config["arr_download_root"] + "/.arr-offline", base
+        return self.config["arr_download_root"] + self.sub(job).rstrip("/"), base
 
     def row(self, job):
         save_path, content_path = self.paths(job)
@@ -415,7 +532,7 @@ class Downloader:
                 "state": state, "progress": job["progress"], "size": size, "total_size": size,
                 "amount_left": 0 if done else int(size * (1 - job["progress"])),
                 "completed": size if done else int(size * job["progress"]), "downloaded": 0, "uploaded": 0,
-                "dlspeed": 0, "upspeed": 0, "eta": 0 if done else 8640000, "num_seeds": job.get("peers", 0),
+                "dlspeed": job.get("dlspeed", 0) if job["status"] == "downloading" else 0, "upspeed": 0, "eta": 0 if done else 8640000, "num_seeds": job.get("peers", 0),
                 "num_leechs": 0, "ratio": 0, "ratio_limit": 0, "seeding_time_limit": -2,
                 "inactive_seeding_time_limit": -2, "seeding_time": 0, "max_ratio": 0, "max_seeding_time": -1,
                 "added_on": int(job["added"]), "completion_on": int(job.get("ready_at", 0)) if done else -1,
