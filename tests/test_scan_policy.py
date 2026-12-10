@@ -162,3 +162,28 @@ class ScanPolicyTests(Fixture):
                 with self.subTest(key=key, value=value):
                     invalid = copy.deepcopy(DEFAULT); invalid['sync'][key] = value
                     with self.assertRaises(ValueError):validate(invalid)
+
+    def test_grace_follow_up_is_scheduled_per_folder(self):
+        service = self.service()
+        service.config['sync'].update(cleanup_enabled=True, delete_grace_seconds=3600)
+        rows = [{'rel': 'Film (2020)/Film.mkv', 'missing_since': 1000.0},
+                {'rel': 'Film (2020)/Film.zh.srt', 'missing_since': 1500.0},
+                {'rel': 'Other (2021)/Other.mkv', 'missing_since': None},
+                {'rel': 'Loose.mkv', 'missing_since': 1000.0}]
+        with patch.object(service.state, 'rows', return_value=rows), \
+             patch('bridge.service.time.time', return_value=1000.0), \
+             patch('bridge.service.time.monotonic', return_value=50.0):
+            service.schedule_grace('pt')
+        # Root-level files are left to the full scan; the folder runs when its first grace ends.
+        self.assertEqual(set(service.pending), {('pt', 'Film (2020)')})
+        self.assertEqual(service.pending[('pt', 'Film (2020)')]['due'], 50.0+3600+30)
+
+    def test_deferred_request_never_postpones_a_normal_scan(self):
+        service = self.service()
+        with patch('bridge.service.time.monotonic', return_value=100.0):
+            service.schedule('pt', 'Film', 'later', delay=3600)
+            service.schedule('pt', 'Film', 'now')
+        self.assertEqual(service.pending[('pt', 'Film')]['due'], 100.0+service.config['sync']['debounce_seconds'])
+        with patch('bridge.service.time.monotonic', return_value=100.0):
+            service.schedule('pt', 'Film', 'later again', delay=3600)
+        self.assertEqual(service.pending[('pt', 'Film')]['due'], 100.0+service.config['sync']['debounce_seconds'])

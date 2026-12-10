@@ -303,7 +303,9 @@ class Engine:
                 deferred += len(revived)
                 missing = [r for r in missing if r["rel"] in confirmed]
             # Cleanup never treats an inaccessible/empty mount as authoritative.
-            if missing and not seen and not self.config["sync"]["allow_empty_cleanup"]:
+            # A scoped scan of a folder that vanished is empty by nature; the source's
+            # health (and, with CD2, the root listing's marker) was checked above.
+            if missing and not seen and not scope and not self.config["sync"]["allow_empty_cleanup"]:
                 errors.append("空快照保护：本次不删除任何托管文件")
             elif missing and len(missing)/max(len(rows),1) > self.config["sync"]["max_delete_fraction"]:
                 errors.append(f"删除熔断：缺失 {len(missing)}/{len(rows)}，超出 max_delete_fraction")

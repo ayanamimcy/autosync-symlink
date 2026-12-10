@@ -1,3 +1,4 @@
+import shutil
 import copy
 from io import BytesIO
 import json
@@ -204,6 +205,18 @@ class EngineTests(Fixture):
         self.file('Movie.mkv'); self.engine.scan(self.lib)
         (self.source/'Movie.mkv').unlink(); self.config['sync']['allow_empty_cleanup']=False
         self.assertIn('空快照保护',''.join(self.engine.scan(self.lib,cleanup=True)['errors']))
+
+    def test_scoped_scan_cleans_a_vanished_folder(self):
+        # The folder's scan is empty by nature; the empty-snapshot guard is for whole-library scans.
+        self.file('Gone (2020)/Gone.mkv'); self.file('Kept (2021)/Kept.mkv'); self.engine.scan(self.lib)
+        shutil.rmtree(self.source/'Gone (2020)'); self.config['sync']['allow_empty_cleanup']=False
+        first=self.engine.scan(self.lib,scope='Gone (2020)',cleanup=True)
+        self.assertFalse(first['errors'])
+        self.assertIn('开始缺失宽限期',[c['action'] for c in first['changes']])
+        second=self.engine.scan(self.lib,scope='Gone (2020)',cleanup=True)
+        self.assertFalse(second['errors'])
+        self.assertFalse((self.output/'Gone (2020)/Gone.mkv').is_symlink())
+        self.assertTrue((self.output/'Kept (2021)/Kept.mkv').is_symlink())
 
     def test_dry_run_has_no_side_effects(self):
         self.file('Movie.mkv')

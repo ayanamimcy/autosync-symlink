@@ -86,13 +86,20 @@ class Service:
         self.state.log("INFO","服务启动；等待源目录标记和 CloudDrive 配置")
         self.monitor.start(); self.native.start(); self.thread.start(); self.notifier.start()
         self.checker.start()
+        for lib in self.config["libraries"]:
+            if lib["enabled"]:
+                self.schedule_grace(lib["id"])  # grace periods that ran out while stopped
 
-    def schedule(self, lib, scope="", reason="自动"):
-        """Queue an automatic scan; reasons of merged requests are kept for display."""
+    def schedule(self, lib, scope="", reason="自动", delay=None):
+        """Queue an automatic scan; reasons of merged requests are kept for display.
+
+        `delay` (seconds) defers the scan; merged requests run at the earliest due time,
+        so a deferred follow-up never postpones a normal scan."""
         with self.queue_lock:
+            due = time.monotonic()+(self.config["sync"]["debounce_seconds"] if delay is None else delay)
             def add(key, reasons):
-                entry = self.pending.setdefault(key, {"due": time.monotonic()+self.config["sync"]["debounce_seconds"],
-                                                      "since": time.time(), "reasons": set()})
+                entry = self.pending.setdefault(key, {"due": due, "since": time.time(), "reasons": set()})
+                entry["due"] = min(entry["due"], due)
                 entry["reasons"] |= reasons
             if (lib,"") in self.pending:
                 add((lib,""), {reason}); return
@@ -102,6 +109,26 @@ class Service:
                     merged |= self.pending.pop(key)["reasons"]
                 add((lib,""), merged); return
             add((lib,scope), {reason})
+
+    def schedule_grace(self, library, scope=""):
+        """Rescan folders whose missing files are in the deletion grace period once it ends.
+
+        Without this, grace that started in an event scan only finishes on the next scan
+        that happens to cover the folder (often the nightly full scan). Files directly in
+        the library root are left to the full scan: scheduling a whole-library scan here
+        would merge and defer the library's other pending scans."""
+        if not self.config["sync"]["cleanup_enabled"]:
+            return
+        grace = self.config["sync"]["delete_grace_seconds"]
+        prefix = scope.rstrip("/")+"/" if scope else ""
+        due = {}
+        for row in self.state.rows(library):
+            if row["missing_since"] is None or not row["rel"].startswith(prefix) or "/" not in row["rel"]:
+                continue
+            folder = row["rel"].split("/", 1)[0]
+            due[folder] = min(due.get(folder, float("inf")), row["missing_since"]+grace)
+        for folder, at in sorted(due.items()):
+            self.schedule(library, folder, "缺失宽限期到期", delay=max(at-time.time(), 0)+30)
 
     def full_due(self, lib, now):
         """Whether the periodic full scan of a library is due at wall-clock time `now`.
@@ -271,6 +298,8 @@ class Service:
                     with self.progress_lock:
                         self.scan_progress.pop(lib["id"], None)
             results.append(result)
+            if cleanup and action != "preview":
+                self.schedule_grace(lib["id"], scope)
             if action != "preview" and not result.get("skipped"):
                 self.last_results[lib["id"]] = {"at":time.time(),**result}
                 if result["deferred"]:
