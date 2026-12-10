@@ -16,9 +16,6 @@ from .cloud_scan import CloudScanner
 from .cloud_content import CloudContent
 
 VIDEOS = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".webm", ".iso", ".rmvb"}
-# Music libraries: audio is linked like video (never read or copied).
-AUDIO = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wv", ".ape", ".alac", ".aiff", ".dsf"}
-MEDIA = VIDEOS | AUDIO
 METADATA = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".xml"}
 
 
@@ -223,7 +220,7 @@ class Engine:
                                  workers=self.config["sync"]["scan_workers"])
         for item in inventory:
             files.append(item)
-            if item[0].suffix.lower() in MEDIA | METADATA:
+            if item[0].suffix.lower() in VIDEOS | METADATA:
                 report(increments={"seen":1}, path=str(item[0]))
         files.sort(key=lambda item: item[0].as_posix())
         assert_unchanged(lib, mount_ids)
@@ -237,13 +234,13 @@ class Engine:
         planned, dests, parents = [], set(), set()
         for p, st in files:
             ext = p.suffix.lower()
-            if ext not in MEDIA | METADATA:
+            if ext not in VIDEOS | METADATA:
                 continue
             rel = p.relative_to(source).as_posix(); seen.add(rel)
             if now-st.st_mtime < self.config["sync"]["settle_seconds"]:
                 deferred += 1
                 continue
-            kind = lib["mode"] if ext in MEDIA else "metadata"
+            kind = lib["mode"] if ext in VIDEOS else "metadata"
             dest_rel = str(Path(rel).with_suffix(".strm")).replace("\\","/") if kind == "strm" else rel
             # Case-fold catches Windows collisions even in tests on POSIX.
             name = dest_rel.casefold()
