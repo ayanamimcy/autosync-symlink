@@ -82,6 +82,19 @@ class EngineTests(Fixture):
         self.assertEqual(self.state.rows('pt')[0]['kind'], 'strm')
         self.assertEqual(self.engine.scan(self.lib)['change_count'], 0)
 
+    def test_audio_is_linked_like_video(self):
+        track = self.file('Artist/Album/01 Song.FLAC', b'audio')
+        self.file('Artist/Album/02 Song.mp3', b'audio')
+        self.file('Artist/Album/cover.jpg', b'jpg')
+        self.file('Artist/Album/disc.cue', b'cue')
+        result = self.engine.scan(self.lib)
+        self.assertEqual(result['change_count'], 3)
+        link = self.output/'Artist/Album/01 Song.FLAC'
+        self.assertTrue(link.is_symlink()); self.assertEqual(link.resolve(), track.resolve())
+        self.assertTrue((self.output/'Artist/Album/02 Song.mp3').is_symlink())
+        self.assertFalse((self.output/'Artist/Album/cover.jpg').is_symlink())
+        self.assertFalse((self.output/'Artist/Album/disc.cue').exists())
+
     def test_symlink_and_real_metadata_copy(self):
         movie=self.file('Movie (2024)/Movie.mkv')
         self.file('Movie (2024)/movie.nfo',b'<movie/>')
