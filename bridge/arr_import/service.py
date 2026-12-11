@@ -239,6 +239,12 @@ class Importer:
             cloud.move(renamed, target_dir)
             return True
         staged = cloud.get_file(original) if original != renamed else None
+        if not staged and job.get("copy_requested"):
+            # The provider may name the copy differently (115 drops a "(1)" suffix that marks
+            # a duplicate): take the single staged file with the same size and SHA1.
+            same = [f for f in cloud.children(posixpath.dirname(original)) if matches(f, fingerprint)]
+            if len(same) == 1:
+                staged, original = same[0], same[0]["path"]
         if staged:
             if not matches(staged, fingerprint):
                 raise Conflict("暂存文件的 SHA1 或大小不符")

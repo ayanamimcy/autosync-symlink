@@ -61,14 +61,18 @@ class Cloud:
         return result
 
     def get_file(self, path):
+        return next((f for f in self.children(posixpath.dirname(path)) if f["path"] == path), None)
+
+    def children(self, path):
+        """Entries of a folder; empty when the folder does not exist."""
         try:
-            return next((f for f in self.list_files(posixpath.dirname(path)) if f["path"] == path), None)
+            return self.list_files(path)
         except ConnectionError as e:
-            # Only NOT_FOUND denotes an absent parent: CD2 sends it either as a response
+            # Only NOT_FOUND denotes an absent folder: CD2 sends it either as a response
             # header ("状态 5") or a trailer ("状态 5；…"). Permission/auth/transport
             # errors must never masquerade as absence.
             if re.match(r"CloudDrive gRPC 状态 5(?:；|$)", str(e)):
-                return None
+                return []
             raise
 
     def uploads(self, path):

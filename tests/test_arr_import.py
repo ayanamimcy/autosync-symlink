@@ -44,9 +44,13 @@ class FakeCloud:
         self.calls = []
         self.move_timeout = False
         self.delayed_copy = False
+        self.copy_name = None
 
     def get_file(self, path):
         return copy.deepcopy(self.files.get(path))
+
+    def children(self, path):
+        return [copy.deepcopy(f) for p, f in self.files.items() if posixpath.dirname(p) == path]
 
     def uploads(self, path):
         return copy.deepcopy(self.tasks)
@@ -58,7 +62,7 @@ class FakeCloud:
         self.calls.append(("copy", source, directory))
         if self.delayed_copy:
             return
-        path = directory + "/" + posixpath.basename(source)
+        path = directory + "/" + (self.copy_name or posixpath.basename(source))
         self.files.setdefault(path, movie(path, self.files[source]["hashes"][2]))
 
     def rename(self, source, name):
@@ -214,6 +218,16 @@ class ImportTests(unittest.TestCase):
         self.imp.retry(job_id)
         self.ticks()
         self.assertEqual(self.store.get(job_id)["status"], "completed")
+
+    def test_copy_renamed_by_provider_is_found_by_content(self):
+        # 115 drops a "(1)" duplicate suffix when copying; the staged file must still be picked up.
+        job_id = self.submit()
+        self.cloud.copy_name = "copied under another name.mkv"
+        self.ticks()
+        self.assertEqual(self.store.get(job_id)["status"], "completed")
+        self.assertEqual(len([c for c in self.cloud.calls if c[0] == "copy"]), 1)
+        self.assertTrue(any(c[0] == "rename" and c[1].endswith("/copied under another name.mkv")
+                            for c in self.cloud.calls))
 
     def test_only_explicitly_disabled_matched_rules_return_native(self):
         self.cfg["rules"][0]["enabled"] = False
