@@ -511,6 +511,31 @@ class CloudWireTests(unittest.TestCase):
             self.assertIsNone(cloud.get_file("/115open/missing/file.mkv"))
             self.assertIsNone(cloud.walk("/115open/missing"))
 
+    def test_qb_logs_in_again_after_an_expired_session(self):
+        from bridge.arr_download.clients import Qbittorrent
+        qb = Qbittorrent({"url": "http://qb:8080", "username": "u", "password": "p"})
+        calls, state = [], {"session": False, "login_fixes": True}
+
+        def fake_open(path, form=None):
+            calls.append(path)
+            if path == "auth/login":
+                state["session"] = state["login_fixes"]
+                return "Ok."
+            if not state["session"]:
+                raise UpstreamError("qB HTTP 403；" + path)
+            return "[]"
+
+        with patch.object(qb, "_open", side_effect=fake_open):
+            qb.logged_in = True  # a session that qB has since dropped
+            self.assertIsNone(qb.info("ab" * 20))
+            self.assertEqual(calls, ["torrents/info", "auth/login", "torrents/info"])
+            # 403 right after a fresh login is a real refusal: no endless retry.
+            calls.clear()
+            qb.logged_in, state["session"], state["login_fixes"] = False, False, False
+            with self.assertRaises(UpstreamError):
+                qb.info("ab" * 20)
+            self.assertEqual(calls, ["auth/login", "torrents/info"])
+
 
 class HttpTests(Base):
     def setUp(self):

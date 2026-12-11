@@ -145,6 +145,17 @@ class Qbittorrent:
             raise UpstreamError(f"qB {path} 异常（{type(error).__name__}）") from None
 
     def call(self, path, form=None):
+        fresh = not self.logged_in
+        try:
+            return self._call(path, form)
+        except UpstreamError as error:
+            # qB drops idle WebUI sessions (an hour by default) and then answers 403: log in again once.
+            if fresh or "HTTP 403" not in str(error):
+                raise
+            self.logged_in = False
+            return self._call(path, form)
+
+    def _call(self, path, form=None):
         if not self.logged_in:
             from http.cookiejar import CookieJar
             from urllib.request import HTTPCookieProcessor
